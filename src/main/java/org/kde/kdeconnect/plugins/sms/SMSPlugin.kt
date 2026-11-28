@@ -145,29 +145,31 @@ class SMSPlugin : Plugin() {
         // Lock so no one uses the mostRecentTimestamp between the moment we read it and the
         // moment we update it. This is because reading the Messages DB can take long.
         mostRecentTimestampLock.lock()
+        try {
+            val messages: List<SMSHelper.Message> = getMessagesInRange(context, null, mostRecentTimestamp, null, false)
+                .filter { it.date > mostRecentTimestamp }
+            if (messages.isEmpty()) return
+            val newest = messages.maxOf { it.date }
 
-        if (!haveMessagesBeenRequested) {
-            // Since the user has not requested a message, there is most likely nobody listening
-            // for message updates, so just drop them rather than spending battery/time sending
-            // updates that don't matter.
-            mostRecentTimestampLock.unlock()
-            return
-        }
-        val messages: List<SMSHelper.Message> = getMessagesInRange(context, null, mostRecentTimestamp, null, false)
-
-        var newMostRecentTimestamp: Long = mostRecentTimestamp
-        for (message: SMSHelper.Message in messages) {
-            if (message.date >= newMostRecentTimestamp) {
-                newMostRecentTimestamp = message.date
+            if (!haveMessagesBeenRequested) {
+                // Nobody has asked for messages, so there is no one to push to. Move the cursor anyway: the Mac
+                // pulls conversations (and a thread's history) when it does connect, so it must not later receive
+                // everything since the phone was first set up.
+                mostRecentTimestamp = newest
+                preferences.edit().putLong(KEY_LAST_DELIVERED_TIMESTAMP, newest).apply()
+                return
             }
+
+            // Only move the cursor once every packet actually left the phone. If the Mac is offline it stays put,
+            // and the next database change or the Mac's next request pushes everything from here again.
+            for (batch in messages.chunked(50)) {
+                if (!device.sendPacketBlocking(constructBulkMessagePacket(batch))) return
+            }
+            mostRecentTimestamp = newest
+            preferences.edit().putLong(KEY_LAST_DELIVERED_TIMESTAMP, newest).apply()
+        } finally {
+            mostRecentTimestampLock.unlock()
         }
-
-        // Update the most recent counter
-        mostRecentTimestamp = newMostRecentTimestamp
-        mostRecentTimestampLock.unlock()
-
-        // Send the alert about the update
-        device.sendPacket(constructBulkMessagePacket(messages))
     }
 
     /**
@@ -242,7 +244,13 @@ class SMSPlugin : Plugin() {
         // To see debug messages for Klinker library, uncomment the below line
         //Log.setDebug(true)
         mostRecentTimestampLock.lock()
-        mostRecentTimestamp = getNewestMessageTimestamp(context)
+        mostRecentTimestamp = if (preferences.contains(KEY_LAST_DELIVERED_TIMESTAMP)) {
+            preferences.getLong(KEY_LAST_DELIVERED_TIMESTAMP, 0L)
+        } else {
+            getNewestMessageTimestamp(context).also {
+                preferences.edit().putLong(KEY_LAST_DELIVERED_TIMESTAMP, it).apply()
+            }
+        }
         mostRecentTimestampLock.unlock()
     }
 
@@ -319,6 +327,9 @@ class SMSPlugin : Plugin() {
             device.sendPacket(partialReply)
         }
 
+        // The Mac just asked for messages: flush anything that arrived while it was away.
+        sendLatestMessage()
+
         return true
     }
 
@@ -339,6 +350,9 @@ class SMSPlugin : Plugin() {
         val reply: NetworkPacket = constructBulkMessagePacket(conversation)
 
         device.sendPacket(reply)
+
+        // The Mac just asked for messages: flush anything that arrived while it was away.
+        sendLatestMessage()
 
         return true
     }
@@ -378,6 +392,9 @@ class SMSPlugin : Plugin() {
         )
 
     companion object {
+        /** Persisted across process restarts: messages that arrived while Janus was dead are still pushed. */
+        private const val KEY_LAST_DELIVERED_TIMESTAMP = "sms_last_delivered_timestamp"
+
         /**
          * Packet used to indicate a batch of messages has been pushed from the remote device
          *
